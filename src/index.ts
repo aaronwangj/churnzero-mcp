@@ -24,13 +24,12 @@ const authHeader =
 
 // --- Helpers ---
 
-async function czFetch(entity: string, params: Record<string, string> = {}) {
-  const url = new URL(`${baseUrl}/${entity}`);
-  for (const [k, v] of Object.entries(params)) {
-    if (v) url.searchParams.set(k, v);
-  }
+// ChurnZero's OData API returns at most 25 records per response regardless of
+// $top, with an @odata.nextLink pointing at the next page.
+const MAX_PAGES = 100;
 
-  const res = await fetch(url.toString(), {
+async function czFetchPage(url: string) {
+  const res = await fetch(url, {
     headers: { Authorization: authHeader, Accept: "application/json" },
   });
 
@@ -39,7 +38,48 @@ async function czFetch(entity: string, params: Record<string, string> = {}) {
     throw new Error(`ChurnZero API ${res.status}: ${body}`);
   }
 
-  return res.json();
+  return res.json() as Promise<Record<string, unknown>>;
+}
+
+async function czFetch(
+  entity: string,
+  params: Record<string, string> = {},
+  maxRecords?: number
+) {
+  const url = new URL(`${baseUrl}/${entity}`);
+  for (const [k, v] of Object.entries(params)) {
+    if (v) url.searchParams.set(k, v);
+  }
+
+  const first = await czFetchPage(url.toString());
+
+  // Single-entity responses (e.g. Account(123)) have no value array.
+  if (!Array.isArray(first.value)) return first;
+
+  const records: unknown[] = [...first.value];
+  let nextLink = first["@odata.nextLink"];
+  let pages = 1;
+
+  while (
+    typeof nextLink === "string" &&
+    pages < MAX_PAGES &&
+    (maxRecords == null || records.length < maxRecords)
+  ) {
+    const page = await czFetchPage(nextLink);
+    if (Array.isArray(page.value)) records.push(...page.value);
+    nextLink = page["@odata.nextLink"];
+    pages++;
+  }
+
+  const result: Record<string, unknown> = {
+    ...first,
+    value: maxRecords != null ? records.slice(0, maxRecords) : records,
+  };
+  delete result["@odata.nextLink"];
+  if (typeof nextLink === "string" && (maxRecords == null || records.length < maxRecords)) {
+    result.truncated = `Stopped after ${MAX_PAGES} pages; more records exist. Use skip to continue.`;
+  }
+  return result;
 }
 
 function formatResult(data: unknown): string {
@@ -73,8 +113,7 @@ server.tool(
     top: z
       .number()
       .optional()
-      .default(25)
-      .describe("Max records to return (default 25)"),
+      .describe("Max records to return (default: all, following pagination)"),
     skip: z.number().optional().describe("Records to skip for pagination"),
     orderby: z
       .string()
@@ -82,13 +121,17 @@ server.tool(
       .describe('OData $orderby, e.g. "Name asc" or "NextRenewalDate desc"'),
   },
   async ({ filter, select, top, skip, orderby }) => {
-    const data = await czFetch("Account", {
-      $filter: filter ?? "",
-      $select: select ?? "",
-      $top: String(top ?? 25),
-      $skip: skip != null ? String(skip) : "",
-      $orderby: orderby ?? "",
-    });
+    const data = await czFetch(
+      "Account",
+      {
+        $filter: filter ?? "",
+        $select: select ?? "",
+        $top: top != null ? String(top) : "",
+        $skip: skip != null ? String(skip) : "",
+        $orderby: orderby ?? "",
+      },
+      top
+    );
     return { content: [{ type: "text", text: formatResult(data) }] };
   }
 );
@@ -134,18 +177,25 @@ server.tool(
       .string()
       .optional()
       .describe("Comma-separated fields, e.g. Id,FirstName,LastName,Email"),
-    top: z.number().optional().default(25).describe("Max records (default 25)"),
+    top: z
+      .number()
+      .optional()
+      .describe("Max records to return (default: all, following pagination)"),
     skip: z.number().optional().describe("Records to skip"),
     orderby: z.string().optional().describe("OData $orderby expression"),
   },
   async ({ filter, select, top, skip, orderby }) => {
-    const data = await czFetch("Contact", {
-      $filter: filter ?? "",
-      $select: select ?? "",
-      $top: String(top ?? 25),
-      $skip: skip != null ? String(skip) : "",
-      $orderby: orderby ?? "",
-    });
+    const data = await czFetch(
+      "Contact",
+      {
+        $filter: filter ?? "",
+        $select: select ?? "",
+        $top: top != null ? String(top) : "",
+        $skip: skip != null ? String(skip) : "",
+        $orderby: orderby ?? "",
+      },
+      top
+    );
     return { content: [{ type: "text", text: formatResult(data) }] };
   }
 );
@@ -192,16 +242,23 @@ server.tool(
   {
     filter: z.string().optional().describe("OData $filter expression"),
     select: z.string().optional().describe("Comma-separated fields"),
-    top: z.number().optional().default(25).describe("Max records (default 25)"),
+    top: z
+      .number()
+      .optional()
+      .describe("Max records to return (default: all, following pagination)"),
     skip: z.number().optional().describe("Records to skip"),
   },
   async ({ filter, select, top, skip }) => {
-    const data = await czFetch("ChurnScore", {
-      $filter: filter ?? "",
-      $select: select ?? "",
-      $top: String(top ?? 25),
-      $skip: skip != null ? String(skip) : "",
-    });
+    const data = await czFetch(
+      "ChurnScore",
+      {
+        $filter: filter ?? "",
+        $select: select ?? "",
+        $top: top != null ? String(top) : "",
+        $skip: skip != null ? String(skip) : "",
+      },
+      top
+    );
     return { content: [{ type: "text", text: formatResult(data) }] };
   }
 );
@@ -213,14 +270,21 @@ server.tool(
   {
     filter: z.string().optional().describe("OData $filter expression"),
     select: z.string().optional().describe("Comma-separated fields"),
-    top: z.number().optional().default(25).describe("Max records (default 25)"),
+    top: z
+      .number()
+      .optional()
+      .describe("Max records to return (default: all, following pagination)"),
   },
   async ({ filter, select, top }) => {
-    const data = await czFetch("Segment", {
-      $filter: filter ?? "",
-      $select: select ?? "",
-      $top: String(top ?? 25),
-    });
+    const data = await czFetch(
+      "Segment",
+      {
+        $filter: filter ?? "",
+        $select: select ?? "",
+        $top: top != null ? String(top) : "",
+      },
+      top
+    );
     return { content: [{ type: "text", text: formatResult(data) }] };
   }
 );
@@ -238,19 +302,26 @@ server.tool(
     filter: z.string().optional().describe("OData $filter"),
     select: z.string().optional().describe("OData $select"),
     expand: z.string().optional().describe("OData $expand for related entities"),
-    top: z.number().optional().default(25).describe("Max records"),
+    top: z
+      .number()
+      .optional()
+      .describe("Max records to return (default: all, following pagination)"),
     skip: z.number().optional().describe("Records to skip"),
     orderby: z.string().optional().describe("OData $orderby"),
   },
   async ({ entity, filter, select, expand, top, skip, orderby }) => {
-    const data = await czFetch(entity, {
-      $filter: filter ?? "",
-      $select: select ?? "",
-      $expand: expand ?? "",
-      $top: String(top ?? 25),
-      $skip: skip != null ? String(skip) : "",
-      $orderby: orderby ?? "",
-    });
+    const data = await czFetch(
+      entity,
+      {
+        $filter: filter ?? "",
+        $select: select ?? "",
+        $expand: expand ?? "",
+        $top: top != null ? String(top) : "",
+        $skip: skip != null ? String(skip) : "",
+        $orderby: orderby ?? "",
+      },
+      top
+    );
     return { content: [{ type: "text", text: formatResult(data) }] };
   }
 );
